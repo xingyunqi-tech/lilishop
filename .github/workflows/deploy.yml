@@ -1,0 +1,192 @@
+name: Deploy
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      skip-tests:
+        description: "跳过单元测试"
+        required: true
+        default: false
+        type: boolean
+
+concurrency:
+  group: deploy-backend
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  DEPLOY_PATH: /home/workspace/lilishop
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+
+      - name: Run Checkstyle
+        run: mvn -B -ntp -Pquality checkstyle:check
+
+      - name: Package
+        env:
+          SKIP_TESTS: ${{ inputs.skip-tests || false }}
+        run: mvn -B -ntp package "-DskipTests=${SKIP_TESTS}"
+
+      - name: Collect release files
+        run: |
+          mkdir -p release/app
+          for module in buyer-api manager-api im-api; do
+            jar="$(find "$module/target" -maxdepth 1 -type f -name "$module-*.jar" \
+              ! -name "*-sources.jar" ! -name "*-javadoc.jar" ! -name "*-tests.jar" ! -name "*-plain.jar" | head -n 1)"
+            test -n "$jar"
+            cp "$jar" "release/app/$module.jar"
+          done
+          cp -r deploy/. release/
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-release
+          path: release
+          retention-days: 3
+          if-no-files-found: error
+
+  deploy:
+    name: Deploy to Tencent Cloud
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Check secrets
+        env:
+          SSH_HOST: ${{ secrets.TENCENT_HOST }}
+          SSH_USER: ${{ secrets.TENCENT_USER }}
+          SSH_KEY: ${{ secrets.TENCENT_SSH_KEY }}
+          MYSQL_ROOT_PASSWORD: ${{ secrets.MYSQL_ROOT_PASSWORD }}
+          REDIS_PASSWORD: ${{ secrets.REDIS_PASSWORD }}
+          LILI_JWT_SECRET: ${{ secrets.LILI_JWT_SECRET }}
+        run: |
+          has_error=0
+          for pair in TENCENT_HOST:SSH_HOST TENCENT_USER:SSH_USER TENCENT_SSH_KEY:SSH_KEY \
+                      MYSQL_ROOT_PASSWORD:MYSQL_ROOT_PASSWORD REDIS_PASSWORD:REDIS_PASSWORD LILI_JWT_SECRET:LILI_JWT_SECRET; do
+            var="${pair#*:}"
+            if [[ -z "${!var}" ]]; then
+              echo "::error::缺少 ${pair%%:*} secret"
+              has_error=1
+            fi
+          done
+          [[ $has_error -eq 0 ]]
+
+      - name: Download release artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: backend-release
+          path: release
+
+      - name: Setup SSH
+        env:
+          SSH_HOST: ${{ secrets.TENCENT_HOST }}
+          SSH_PORT: ${{ secrets.TENCENT_PORT || 22 }}
+          SSH_KEY: ${{ secrets.TENCENT_SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.TENCENT_KNOWN_HOSTS }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          if [[ -n "$SSH_KNOWN_HOSTS" ]]; then
+            printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/deploy_known_hosts
+          else
+            echo "::warning::未配置 TENCENT_KNOWN_HOSTS，主机指纹通过 ssh-keyscan 临时获取"
+            ssh-keyscan -T 10 -p "$SSH_PORT" -H "$SSH_HOST" > ~/.ssh/deploy_known_hosts
+            test -s ~/.ssh/deploy_known_hosts
+          fi
+
+      - name: Upload release files
+        env:
+          SSH_HOST: ${{ secrets.TENCENT_HOST }}
+          SSH_PORT: ${{ secrets.TENCENT_PORT || 22 }}
+          SSH_USER: ${{ secrets.TENCENT_USER }}
+        run: |
+          SSH_CMD="ssh -i $HOME/.ssh/deploy_key -p $SSH_PORT -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/deploy_known_hosts"
+          REMOTE="$SSH_USER@$SSH_HOST"
+          $SSH_CMD "$REMOTE" "mkdir -p '$DEPLOY_PATH/app' '$DEPLOY_PATH/mysql-init' '$DEPLOY_PATH/www/buyer' '$DEPLOY_PATH/www/seller' '$DEPLOY_PATH/www/manager' '$DEPLOY_PATH/www/im' '$DEPLOY_PATH/www/h5'"
+          rsync -az -e "$SSH_CMD" release/ "$REMOTE:$DEPLOY_PATH/"
+
+      - name: Write environment file
+        env:
+          SSH_HOST: ${{ secrets.TENCENT_HOST }}
+          SSH_PORT: ${{ secrets.TENCENT_PORT || 22 }}
+          SSH_USER: ${{ secrets.TENCENT_USER }}
+          MYSQL_ROOT_PASSWORD: ${{ secrets.MYSQL_ROOT_PASSWORD }}
+          REDIS_PASSWORD: ${{ secrets.REDIS_PASSWORD }}
+          LILI_JWT_SECRET: ${{ secrets.LILI_JWT_SECRET }}
+        run: |
+          SSH_CMD="ssh -i $HOME/.ssh/deploy_key -p $SSH_PORT -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/deploy_known_hosts"
+          printf 'MYSQL_ROOT_PASSWORD=%s\nREDIS_PASSWORD=%s\nLILI_JWT_SECRET=%s\n' \
+            "$MYSQL_ROOT_PASSWORD" "$REDIS_PASSWORD" "$LILI_JWT_SECRET" \
+            | $SSH_CMD "$SSH_USER@$SSH_HOST" "umask 077 && cat > '$DEPLOY_PATH/.env'"
+
+      - name: Restart services
+        env:
+          SSH_HOST: ${{ secrets.TENCENT_HOST }}
+          SSH_PORT: ${{ secrets.TENCENT_PORT || 22 }}
+          SSH_USER: ${{ secrets.TENCENT_USER }}
+        run: |
+          SSH_CMD="ssh -i $HOME/.ssh/deploy_key -p $SSH_PORT -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/deploy_known_hosts"
+          $SSH_CMD "$SSH_USER@$SSH_HOST" "DEPLOY_PATH='$DEPLOY_PATH' bash -s" <<'EOF'
+          set -eu
+          cd "$DEPLOY_PATH"
+          if [ ! -d data/mysql/mysql ] && [ -z "$(ls -A mysql-init)" ]; then
+            echo "mysql-init 为空且数据库尚未初始化，请先把建库 SQL 放入 $DEPLOY_PATH/mysql-init"
+            exit 1
+          fi
+          docker compose up -d --remove-orphans
+          docker compose restart buyer-api manager-api im-api nginx
+          EOF
+
+      - name: Wait for health checks
+        env:
+          SSH_HOST: ${{ secrets.TENCENT_HOST }}
+          SSH_PORT: ${{ secrets.TENCENT_PORT || 22 }}
+          SSH_USER: ${{ secrets.TENCENT_USER }}
+        run: |
+          SSH_CMD="ssh -i $HOME/.ssh/deploy_key -p $SSH_PORT -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/deploy_known_hosts"
+          $SSH_CMD "$SSH_USER@$SSH_HOST" "DEPLOY_PATH='$DEPLOY_PATH' bash -s" <<'EOF'
+          set -u
+          for port in 8888 8887 8885; do
+            ok=0
+            for attempt in $(seq 1 36); do
+              if curl -fsS -m 3 "http://127.0.0.1:${port}/actuator/health" >/dev/null 2>&1; then
+                ok=1
+                break
+              fi
+              sleep 5
+            done
+            if [ "$ok" -ne 1 ]; then
+              echo "port ${port} is not healthy"
+              cd "$DEPLOY_PATH" && docker compose ps && docker compose logs --tail 80
+              exit 1
+            fi
+            echo "port ${port} is healthy"
+          done
+          EOF
+
+      - name: Cleanup SSH key
+        if: always()
+        run: rm -f ~/.ssh/deploy_key ~/.ssh/deploy_known_hosts
