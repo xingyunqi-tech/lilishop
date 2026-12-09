@@ -70,7 +70,7 @@ jobs:
     name: Deploy to Tencent Cloud
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 90
 
     steps:
       - name: Check secrets
@@ -126,7 +126,7 @@ jobs:
           SSH_CMD="ssh -i $HOME/.ssh/deploy_key -p $SSH_PORT -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/deploy_known_hosts"
           REMOTE="$SSH_USER@$SSH_HOST"
           $SSH_CMD "$REMOTE" "mkdir -p '$DEPLOY_PATH/app' '$DEPLOY_PATH/mysql-init' '$DEPLOY_PATH/www/buyer' '$DEPLOY_PATH/www/seller' '$DEPLOY_PATH/www/manager' '$DEPLOY_PATH/www/im' '$DEPLOY_PATH/www/h5'"
-          rsync -az -e "$SSH_CMD" release/ "$REMOTE:$DEPLOY_PATH/"
+          rsync -az --partial --info=progress2 -e "$SSH_CMD" release/ "$REMOTE:$DEPLOY_PATH/"
 
       - name: Write environment file
         env:
