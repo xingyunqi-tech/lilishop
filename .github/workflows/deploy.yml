@@ -23,8 +23,8 @@ env:
   DEPLOY_PATH: /home/workspace/lilishop
 
 jobs:
-  build:
-    name: Build
+  verify:
+    name: Verify
     runs-on: ubuntu-latest
     timeout-minutes: 40
 
@@ -47,30 +47,11 @@ jobs:
           SKIP_TESTS: ${{ inputs.skip-tests || false }}
         run: mvn -B -ntp package "-DskipTests=${SKIP_TESTS}"
 
-      - name: Collect release files
-        run: |
-          mkdir -p release/app
-          for module in buyer-api manager-api im-api; do
-            jar="$(find "$module/target" -maxdepth 1 -type f -name "$module-*.jar" \
-              ! -name "*-sources.jar" ! -name "*-javadoc.jar" ! -name "*-tests.jar" ! -name "*-plain.jar" | head -n 1)"
-            test -n "$jar"
-            cp "$jar" "release/app/$module.jar"
-          done
-          cp -r deploy/. release/
-
-      - name: Upload release artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: backend-release
-          path: release
-          retention-days: 3
-          if-no-files-found: error
-
   deploy:
     name: Deploy to Tencent Cloud
-    needs: build
+    needs: verify
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 40
 
     steps:
       - name: Check secrets
@@ -78,26 +59,29 @@ jobs:
           SSH_HOST: ${{ secrets.TENCENT_HOST }}
           SSH_USER: ${{ secrets.TENCENT_USER }}
           SSH_KEY: ${{ secrets.TENCENT_SSH_KEY }}
+          GITEE_SSH_KEY: ${{ secrets.GITEE_SSH_KEY }}
+          GITEE_REPO: ${{ vars.GITEE_REPO }}
           MYSQL_ROOT_PASSWORD: ${{ secrets.MYSQL_ROOT_PASSWORD }}
           REDIS_PASSWORD: ${{ secrets.REDIS_PASSWORD }}
           LILI_JWT_SECRET: ${{ secrets.LILI_JWT_SECRET }}
         run: |
           has_error=0
           for pair in TENCENT_HOST:SSH_HOST TENCENT_USER:SSH_USER TENCENT_SSH_KEY:SSH_KEY \
+                      GITEE_SSH_KEY:GITEE_SSH_KEY GITEE_REPO:GITEE_REPO \
                       MYSQL_ROOT_PASSWORD:MYSQL_ROOT_PASSWORD REDIS_PASSWORD:REDIS_PASSWORD LILI_JWT_SECRET:LILI_JWT_SECRET; do
             var="${pair#*:}"
             if [[ -z "${!var}" ]]; then
-              echo "::error::缺少 ${pair%%:*} secret"
+              echo "::error::缺少 ${pair%%:*}"
               has_error=1
             fi
           done
           [[ $has_error -eq 0 ]]
 
-      - name: Download release artifact
-        uses: actions/download-artifact@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
         with:
-          name: backend-release
-          path: release
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Setup SSH
         env:
@@ -105,10 +89,12 @@ jobs:
           SSH_PORT: ${{ secrets.TENCENT_PORT || 22 }}
           SSH_KEY: ${{ secrets.TENCENT_SSH_KEY }}
           SSH_KNOWN_HOSTS: ${{ secrets.TENCENT_KNOWN_HOSTS }}
+          GITEE_SSH_KEY: ${{ secrets.GITEE_SSH_KEY }}
         run: |
           install -m 700 -d ~/.ssh
           printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
-          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$GITEE_SSH_KEY" > ~/.ssh/gitee_key
+          chmod 600 ~/.ssh/deploy_key ~/.ssh/gitee_key
           if [[ -n "$SSH_KNOWN_HOSTS" ]]; then
             printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/deploy_known_hosts
           else
@@ -116,17 +102,14 @@ jobs:
             ssh-keyscan -T 10 -p "$SSH_PORT" -H "$SSH_HOST" > ~/.ssh/deploy_known_hosts
             test -s ~/.ssh/deploy_known_hosts
           fi
+          ssh-keyscan -T 10 -H gitee.com >> ~/.ssh/deploy_known_hosts
 
-      - name: Upload release files
+      - name: Push source to Gitee
         env:
-          SSH_HOST: ${{ secrets.TENCENT_HOST }}
-          SSH_PORT: ${{ secrets.TENCENT_PORT || 22 }}
-          SSH_USER: ${{ secrets.TENCENT_USER }}
+          GITEE_REPO: ${{ vars.GITEE_REPO }}
         run: |
-          SSH_CMD="ssh -i $HOME/.ssh/deploy_key -p $SSH_PORT -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/deploy_known_hosts"
-          REMOTE="$SSH_USER@$SSH_HOST"
-          $SSH_CMD "$REMOTE" "mkdir -p '$DEPLOY_PATH/app' '$DEPLOY_PATH/mysql-init' '$DEPLOY_PATH/www/buyer' '$DEPLOY_PATH/www/seller' '$DEPLOY_PATH/www/manager' '$DEPLOY_PATH/www/im' '$DEPLOY_PATH/www/h5'"
-          rsync -az --partial --info=progress2 -e "$SSH_CMD" release/ "$REMOTE:$DEPLOY_PATH/"
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/gitee_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/deploy_known_hosts"
+          git push --force "$GITEE_REPO" "$GITHUB_SHA:refs/heads/deploy"
 
       - name: Write environment file
         env:
@@ -140,24 +123,27 @@ jobs:
           SSH_CMD="ssh -i $HOME/.ssh/deploy_key -p $SSH_PORT -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/deploy_known_hosts"
           printf 'MYSQL_ROOT_PASSWORD=%s\nREDIS_PASSWORD=%s\nLILI_JWT_SECRET=%s\n' \
             "$MYSQL_ROOT_PASSWORD" "$REDIS_PASSWORD" "$LILI_JWT_SECRET" \
-            | $SSH_CMD "$SSH_USER@$SSH_HOST" "umask 077 && cat > '$DEPLOY_PATH/.env'"
+            | $SSH_CMD "$SSH_USER@$SSH_HOST" "mkdir -p '$DEPLOY_PATH' && umask 077 && cat > '$DEPLOY_PATH/.env'"
 
-      - name: Restart services
+      - name: Build and restart on server
         env:
           SSH_HOST: ${{ secrets.TENCENT_HOST }}
           SSH_PORT: ${{ secrets.TENCENT_PORT || 22 }}
           SSH_USER: ${{ secrets.TENCENT_USER }}
+          GITEE_REPO: ${{ vars.GITEE_REPO }}
         run: |
-          SSH_CMD="ssh -i $HOME/.ssh/deploy_key -p $SSH_PORT -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/deploy_known_hosts"
-          $SSH_CMD "$SSH_USER@$SSH_HOST" "DEPLOY_PATH='$DEPLOY_PATH' bash -s" <<'EOF'
+          SSH_CMD="ssh -i $HOME/.ssh/deploy_key -p $SSH_PORT -o ServerAliveInterval=30 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/deploy_known_hosts"
+          $SSH_CMD "$SSH_USER@$SSH_HOST" "DEPLOY_PATH='$DEPLOY_PATH' GITEE_REPO='$GITEE_REPO' COMMIT='$GITHUB_SHA' bash -s" <<'EOF'
           set -eu
-          cd "$DEPLOY_PATH"
-          if [ ! -d data/mysql/mysql ] && [ -z "$(ls -A mysql-init)" ]; then
-            echo "mysql-init 为空且数据库尚未初始化，请先把建库 SQL 放入 $DEPLOY_PATH/mysql-init"
-            exit 1
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/gitee_deploy -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+          if [ ! -d "$DEPLOY_PATH/src/.git" ]; then
+            git clone --no-checkout "$GITEE_REPO" "$DEPLOY_PATH/src"
           fi
-          docker compose up -d --remove-orphans
-          docker compose restart buyer-api manager-api im-api nginx
+          cd "$DEPLOY_PATH/src"
+          git remote set-url origin "$GITEE_REPO"
+          git fetch --force origin deploy
+          git checkout --force --detach "$COMMIT"
+          DEPLOY_PATH="$DEPLOY_PATH" bash deploy/release.sh
           EOF
 
       - name: Wait for health checks
@@ -189,4 +175,4 @@ jobs:
 
       - name: Cleanup SSH key
         if: always()
-        run: rm -f ~/.ssh/deploy_key ~/.ssh/deploy_known_hosts
+        run: rm -f ~/.ssh/deploy_key ~/.ssh/gitee_key ~/.ssh/deploy_known_hosts
